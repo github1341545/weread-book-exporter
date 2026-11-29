@@ -2,6 +2,9 @@ cache/
 output/
 build/
 dist/
+_internal/
+*.exe
+debug.log
 .venv/
 venv/
 __pycache__/

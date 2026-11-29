@@ -72,6 +72,36 @@ python main.py https://weread.qq.com/web/reader/3b132980813ab94eeg013129
 
 *(高级用法：如需分步运行，也可单独执行 `python crawl_weread.py <链接或ID>` 与 `python export_book.py <链接或ID>`)*
 
+### 3. 图形界面 / 独立 exe（可视化操作）
+
+不想用命令行，可直接运行可视化版本（源码：`gui.py`）：
+
+```bash
+python gui.py
+```
+
+或直接双击项目根目录下的 `WeReadExporter.exe`（已打包的 Windows 独立程序）。
+
+> ⚠️ `WeReadExporter.exe` 必须和 `_internal\` 文件夹放在**同一目录**下，只复制 exe 会因缺少依赖而闪退。
+
+界面功能：
+
+- 粘贴书籍链接或 ID，点击「开始抓取」，抓取与导出日志实时滚动显示
+- 点击「终止抓取」立即结束抓取进程与浏览器（已抓页面保留，下次运行自动续抓）
+- 自动记住上次输入的链接，并提供「打开输出目录」按钮
+
+> **提示**：
+> - exe 的数据目录就是 **exe 所在目录** 下的 `output/` 与 `cache/`。放在项目根目录时，与 `python main.py` 完全共用同一份数据和登录态；把 exe 挪到别的目录，数据也会跟着换过去（相当于换了一台“新机器”）。
+> - 首次运行同样需要微信扫码登录一次；同一时间只能运行一个实例。
+> - 重新打包（`python -m PyInstaller WeReadExporter.spec`）会重建 `dist\WeReadExporter`，把 exe 和 `_internal` 复制到项目根时注意别覆盖已有 `output/`、`cache/`。
+
+如需自行打包 exe：
+
+```bash
+python -m PyInstaller WeReadExporter.spec
+```
+
+
 ---
 
 ## 🛠️ 工作流程
