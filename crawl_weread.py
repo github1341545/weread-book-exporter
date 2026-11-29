@@ -22,6 +22,8 @@ import urllib.request
 
 from playwright.async_api import async_playwright
 
+from app_paths import BASE
+
 if sys.platform == "win32":
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -29,7 +31,6 @@ if sys.platform == "win32":
     except Exception:
         pass
 
-BASE = os.path.dirname(os.path.abspath(__file__))
 USER_DATA_DIR = os.environ.get("WEREAD_PROFILE", os.path.join(BASE, "cache", "browser_profile"))
 
 # 翻页节奏配置：温和防风控
@@ -258,6 +259,111 @@ def norm(s):
     return re.sub(r"[\s\u200b\ufeff\u3000\-_:：,，、.·]+", "", s or "")
 
 
+def calc_resume_cat_idx(completed_titles, catalog):
+    """
+    计算续传的目录索引位置。
+    
+    Args:
+        completed_titles: 已完成的章节标题列表（按顺序）
+        catalog: 完整目录列表
+    
+    Returns:
+        int: 应该从目录第几项继续（0 表示从头开始）
+        -1: 表示全部完成
+    """
+    if not completed_titles or not catalog:
+        return 0
+    
+    last_done_norm = norm(completed_titles[-1])
+    for ci, cat in enumerate(catalog):
+        if norm(cat) == last_done_norm or last_done_norm.startswith(norm(cat)):
+            return ci + 1
+    
+    # 没找到匹配，从头开始
+    return 0
+
+
+def load_page_json(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def page_text_sig(data):
+    return norm("".join(data.get("lines") or []))
+
+
+def restore_resume_context(raw_dir, raw_pages, fallback_title):
+    """按已落盘页面恢复续传上下文：最后一页所属章节 + 该章节已抓取的正文块"""
+    last = load_page_json(os.path.join(raw_dir, raw_pages[-1]))
+    title = last.get("chapter") or fallback_title
+    blocks = []
+    for name in raw_pages:
+        data = load_page_json(os.path.join(raw_dir, name))
+        if data.get("chapter") == title:
+            blocks.extend(data.get("blocks") or [])
+    return title, blocks, page_text_sig(last)
+
+
+async def drain_page_sig(page):
+    """取走当前页缓存的文字并返回归一化签名"""
+    chars = await page.evaluate("() => window.__wr_drain()")
+    texts = []
+    for _side, pchars in split_pages(chars):
+        for ln in page_lines(pchars):
+            texts.append(ln["text"])
+    return norm("".join(texts))
+
+
+async def fast_forward_pages(page, steps, target_sig=None, max_scan=8):
+    """逐页快进到已抓取的断点页（不采集、不落盘），并用页面内容校验落点。
+
+    每翻一页都等待渲染完成，避免按键过快导致丢页；到达断点页后再前进一页，
+    并保留该页缓冲供主循环首次采集。
+    """
+    if steps > 0:
+        print(f"⏩ 快进至断点位置（{steps} 页，期间不重复采集）...", flush=True)
+
+    matched = False
+    if steps <= 0 and target_sig:
+        matched = await drain_page_sig(page) == target_sig
+    for i in range(max(0, steps)):
+        await page.mouse.click(600, 450)
+        await page.keyboard.press("ArrowRight")
+        await wait_stable_chars(page, timeout=2.5)
+        if target_sig and await drain_page_sig(page) == target_sig:
+            matched = True
+            break
+        if not target_sig:
+            await page.evaluate("() => window.__wr_drain()")
+        if (i + 1) % 20 == 0 or i + 1 == steps:
+            print(f"   ⏩ 已快进 {i + 1}/{steps} 页", flush=True)
+
+    if target_sig and not matched:
+        # 按键偶发丢失时，允许再向后补翻少量页寻找断点页
+        for k in range(1, max_scan + 1):
+            await page.mouse.click(600, 450)
+            await page.keyboard.press("ArrowRight")
+            await wait_stable_chars(page, timeout=2.5)
+            if await drain_page_sig(page) == target_sig:
+                matched = True
+                print(f"   ✅ 已校正落点（补翻 {k} 页）", flush=True)
+                break
+        if not matched:
+            print("   ❌ 未能定位断点页，为避免数据错位已停止续抓；请用 --force 重新抓取。", flush=True)
+            return False
+    elif matched:
+        print("   ✅ 已到达断点页，继续抓取", flush=True)
+
+    # 再前进一页，并保留该页缓冲，使主循环首步采集的正是新页
+    await page.mouse.click(600, 450)
+    await page.keyboard.press("ArrowRight")
+    await wait_stable_chars(page, timeout=3.0)
+    return True
+
+
 def size_of(f):
     m = re.search(r"([\d.]+)px", f or "")
     return float(m.group(1)) if m else 0.0
@@ -459,6 +565,75 @@ async def wait_stable_chars(page, timeout=6.0):
     return last_n
 
 
+async def navigate_to_chapter(page, items, nav_idx, target_title, max_retries=3):
+    """
+    导航到指定章节并验证是否成功。
+    
+    Args:
+        page: Playwright 页面对象
+        items: 目录项定位器
+        nav_idx: 目标目录索引
+        target_title: 目标章节标题
+        max_retries: 最大重试次数
+    
+    Returns:
+        bool: 是否成功导航到目标章节
+    """
+    target_norm = norm(target_title)
+    
+    for attempt in range(max_retries):
+        try:
+            # 点击目录项
+            it = items.nth(nav_idx)
+            await it.scroll_into_view_if_needed()
+            await asyncio.sleep(0.3)
+            await it.click(timeout=5000)
+            await asyncio.sleep(1.5)
+            
+            # 关闭目录面板（如果还开着）
+            try:
+                if await page.locator(".readerCatalog_list_item").first.is_visible():
+                    await page.click("button.readerControls_item.catalog", timeout=2000)
+            except Exception:
+                await page.keyboard.press("Escape")
+            
+            # 等待页面渲染稳定
+            await wait_stable_chars(page, timeout=4.0)
+            
+            # 验证：检查当前页面是否包含目标章节标题
+            chars = await page.evaluate("() => window.__wr_drain()")
+            pages = split_pages(chars)
+            
+            for side, pchars in pages:
+                lines = page_lines(pchars)
+                for ln in lines:
+                    txt = ln["text"].strip()
+                    if norm(txt) == target_norm:
+                        # 找到目标标题，导航成功
+                        return True
+                    # 检查标题是否包含在行首（处理标题与正文粘连的情况）
+                    if norm(txt).startswith(target_norm) and len(txt) < len(target_title) + 10:
+                        return True
+            
+            # 没找到目标标题，可能是导航失败
+            if attempt < max_retries - 1:
+                print(f"  ⚠️ 导航验证失败，第 {attempt + 1} 次重试...", flush=True)
+                await asyncio.sleep(1.0)
+            else:
+                print(f"  ⚠️ 导航验证失败（已重试 {max_retries} 次），但继续执行...", flush=True)
+                return False
+                
+        except Exception as e:
+            if attempt < max_retries - 1:
+                print(f"  ⚠️ 导航异常: {e}，第 {attempt + 1} 次重试...", flush=True)
+                await asyncio.sleep(1.0)
+            else:
+                print(f"  ⚠️ 导航异常（已重试 {max_retries} 次）: {e}", flush=True)
+                return False
+    
+    return False
+
+
 async def check_cookies_login(ctx):
     """基于真实鉴权凭证检查登录态，彻底避免访客目录误判"""
     try:
@@ -617,7 +792,7 @@ async def main(book_id_or_url, force=False):
             json.dump(catalog, f, ensure_ascii=False, indent=2)
         print(f"📑 目录共 {n} 项: {catalog[:3]} ... {catalog[-2:] if n > 3 else ''}", flush=True)
 
-        # 断点续传智能计算：匹配已完成的章节
+        # 断点续传：以“已落盘页数”为准（章节标题仅用于完成判定与展示）
         existing_chap_files = sorted([f for f in os.listdir(raw_dir) if f.startswith("chap_") and f.endswith(".json")])
         completed_titles = []
         for cf in existing_chap_files:
@@ -629,36 +804,35 @@ async def main(book_id_or_url, force=False):
             except Exception:
                 pass
 
-        resume_cat_idx = 0
-        if completed_titles and catalog:
-            last_done_norm = norm(completed_titles[-1])
-            for ci, cat in enumerate(catalog):
-                if norm(cat) == last_done_norm or last_done_norm.startswith(norm(cat)):
-                    resume_cat_idx = ci + 1
-                    break
-            if resume_cat_idx >= n:
-                print(f"🎉 目录所有 {n} 个章节此前均已全部抓取完成！")
-                save_crawl_state(book_dir, {
-                    "book_id": book_id,
-                    "completed": True,
-                    "saved_chapter_count": len(completed_titles),
-                    "total_words": state.get("total_words", 0)
-                })
-                await ctx.close()
-                download_all_images(raw_dir, img_dir)
-                return True
+        raw_pages = sorted([f for f in os.listdir(raw_dir) if f.startswith("page_") and f.endswith(".json")])
+        next_step = max(int(re.sub(r"\D", "", f)) for f in raw_pages) + 1 if raw_pages else 0
+        resume_by_pages = next_step > 0 and bool(existing_chap_files)
 
-        if resume_cat_idx > 0 and n > 0:
+        resume_cat_idx = calc_resume_cat_idx(completed_titles, catalog)
+        if resume_cat_idx >= n and not force:
+            print(f"🎉 目录所有 {n} 个章节此前均已全部抓取完成！")
+            save_crawl_state(book_dir, {
+                "book_id": book_id,
+                "completed": True,
+                "saved_chapter_count": len(completed_titles),
+                "total_words": state.get("total_words", 0)
+            })
+            await ctx.close()
+            download_all_images(raw_dir, img_dir)
+            return True
+
+        if resume_by_pages:
             print("\n" + "="*55)
-            print(f"🔄 检测到未完成进度，执行【真·断点续传】：")
-            print(f"   - 历史已完成: {len(completed_titles)} 卷/章 (已落盘至 chapters/ 目录)")
-            print(f"   - 续跑跳转点: 目录第 {resume_cat_idx + 1}/{n} 项《{catalog[resume_cat_idx]}》")
+            print("🔄 检测到未完成进度，执行【按页续传】：")
+            print(f"   - 已落盘 {len(raw_pages)} 页 / {len(completed_titles)} 章")
+            print(f"   - 先快进到第 {next_step} 页，再从第 {next_step} 页继续，不重复覆盖已有内容")
             print("="*55 + "\n", flush=True)
-            nav_idx = min(resume_cat_idx, n - 1)
-        else:
-            nav_idx = 0
+        elif completed_titles and catalog:
+            print(f"⚠️ 未找到已完成章节「{completed_titles[-1]}」对应的目录项，将从头开始抓取", flush=True)
 
-        # 平稳导航至目标章节（首章或续跑断点）
+        nav_idx = 0
+
+        # 平稳导航至章节起点
         if n > 0:
             it = items.nth(nav_idx)
             await it.scroll_into_view_if_needed()
@@ -676,9 +850,18 @@ async def main(book_id_or_url, force=False):
         await wait_stable_chars(page, timeout=5.0)
 
         cur_title = catalog[nav_idx] if catalog and nav_idx < len(catalog) else "扉页"
-        seen_titles = set(completed_titles + [cur_title])
         saved_idx = len(completed_titles)
         buf = []
+
+        if resume_by_pages:
+            # 恢复断点所在章节及其已抓但尚未落盘的正文，避免章节被截断或重复
+            cur_title, buf, target_sig = restore_resume_context(raw_dir, raw_pages, cur_title)
+            print(f"   ↪ 续接章节: 《{cur_title}》（已恢复该章节 {len(buf)} 段正文）", flush=True)
+            if not await fast_forward_pages(page, next_step - 1, target_sig):
+                await ctx.close()
+                return False
+
+        seen_titles = set(completed_titles + [cur_title])
         stale = 0
         seen_last = False
         last_after_seen = 0
@@ -686,9 +869,8 @@ async def main(book_id_or_url, force=False):
         seen_page_sigs = set()
         seen_imgs = set()
 
-        raw_pages = sorted([f for f in os.listdir(raw_dir) if f.startswith("page_") and f.endswith(".json")])
-        start_step = len(raw_pages) if resume_cat_idx > 0 else 0
-        total_words_accum = state.get("total_words", 0) if resume_cat_idx > 0 else 0
+        start_step = next_step if resume_by_pages else 0
+        total_words_accum = state.get("total_words", 0) if resume_by_pages else 0
         t_start = time.time()
         long_pause_at = next_long_pause_at(start_step)
 
@@ -750,11 +932,21 @@ async def main(book_id_or_url, force=False):
                             saved_idx += 1
                             body, im_list = render_md(cur_title, buf, saved_idx)
                             txt_len = len(re.sub(r"<[^>]+>", "", body))
-                            with open(os.path.join(md_dir, "%04d.md" % saved_idx), "w", encoding="utf-8") as f:
-                                f.write(body)
-                            with open(os.path.join(raw_dir, "chap_%04d.json" % saved_idx), "w", encoding="utf-8") as f:
-                                json.dump({"title": cur_title, "images": im_list, "text_len": txt_len}, f, ensure_ascii=False)
-                            print(f"\n  💾 [章节实时落盘] [{saved_idx:02d}] 《{cur_title}》已保存至 chapters/{saved_idx:04d}.md ({txt_len} 字)", flush=True)
+                            
+                            # 防覆盖保护：检查章节文件是否已存在
+                            md_file = os.path.join(md_dir, "%04d.md" % saved_idx)
+                            chap_file = os.path.join(raw_dir, "chap_%04d.json" % saved_idx)
+                            
+                            if os.path.exists(md_file) and os.path.getsize(md_file) > 100:
+                                # 文件已存在且内容不为空，跳过写入
+                                print(f"\n  ⏭️ [章节跳过] [{saved_idx:02d}] 《{cur_title}》文件已存在，跳过覆盖", flush=True)
+                            else:
+                                with open(md_file, "w", encoding="utf-8") as f:
+                                    f.write(body)
+                                with open(chap_file, "w", encoding="utf-8") as f:
+                                    json.dump({"title": cur_title, "images": im_list, "text_len": txt_len}, f, ensure_ascii=False)
+                                print(f"\n  💾 [章节实时落盘] [{saved_idx:02d}] 《{cur_title}》已保存至 chapters/{saved_idx:04d}.md ({txt_len} 字)", flush=True)
+                            
                             save_crawl_state(book_dir, {
                                 "book_id": book_id,
                                 "completed": False,

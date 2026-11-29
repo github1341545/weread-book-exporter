@@ -23,6 +23,7 @@ if sys.platform == "win32":
 
 import crawl_weread
 import export_book
+from app_paths import APP_DIR
 
 
 def print_banner():
@@ -56,16 +57,21 @@ async def run(raw_input, force=False):
         print("\n❌ 导出过程遇到错误，请检查日志。")
         sys.exit(1)
 
-    output_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "output"))
+    output_dir = os.path.join(APP_DIR, "output")
     print("=" * 60)
     print(f"🎉 全部完成！导出的所有文件已保存在:\n👉 {output_dir}")
     print("=" * 60)
 
 
-if __name__ == "__main__":
+def cli(argv=None):
+    """命令行入口（GUI 子进程也复用此函数）
+
+    argv 为不含程序名的参数列表；默认读取 sys.argv[1:]。
+    """
+    argv = list(sys.argv[1:] if argv is None else argv)
     print_banner()
-    force_flag = any(arg in sys.argv for arg in ("--force", "-f"))
-    args = [a for a in sys.argv[1:] if not a.startswith("-")]
+    force_flag = any(arg in ("--force", "-f") for arg in argv)
+    args = [a for a in argv if not a.startswith("-")]
 
     if not args:
         try:
@@ -80,3 +86,7 @@ if __name__ == "__main__":
         user_input = args[0].strip()
 
     asyncio.run(run(user_input, force=force_flag))
+
+
+if __name__ == "__main__":
+    cli()

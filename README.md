@@ -45,7 +45,7 @@
 
 ```bash
 # 克隆仓库
-git clone https://github.com/WANGXIN-567/weread-book-exporter.git
+git clone https://github.com/github1341545/weread-book-exporter.git
 cd weread-book-exporter
 
 # 使用国内高速镜像安装依赖（推荐腾讯云或阿里云，稳定不报 403）
